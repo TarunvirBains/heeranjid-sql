@@ -322,8 +322,10 @@ BEGIN
 
         -- Decompose the 89-bit NUMERIC timestamp using division/modulo
         -- so we never truncate at BIGINT 2^63 limit.
-        ts_high := (floor(current_tick / (2::NUMERIC ^ 41)) %%%% (2::NUMERIC ^ 48))::BIGINT;
-        ts_mid  := (floor(current_tick / (2::NUMERIC ^ 29)) %%%% (2::NUMERIC ^ 12))::BIGINT;
+        -- div() is exact. floor(a / b) is not: the division rounds first, and a
+        -- quotient just below an integer becomes that integer.
+        ts_high := (div(current_tick, 2::NUMERIC ^ 41) %%%% (2::NUMERIC ^ 48))::BIGINT;
+        ts_mid  := (div(current_tick, 2::NUMERIC ^ 29) %%%% (2::NUMERIC ^ 12))::BIGINT;
         ts_low  := (current_tick %%%% (2::NUMERIC ^ 29))::BIGINT;
 
         hi := (ts_high << 16)

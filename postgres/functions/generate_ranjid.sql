@@ -122,8 +122,10 @@ BEGIN
         -- so we never truncate at BIGINT's 2^63 limit. Each component
         -- fits safely in a BIGINT after extraction.
         -- Full range: 2^89 microseconds ≈ 19.62 trillion years.
-        ts_high := (floor(current_tick / (2::NUMERIC ^ 41)) %% (2::NUMERIC ^ 48))::BIGINT;
-        ts_mid  := (floor(current_tick / (2::NUMERIC ^ 29)) %% (2::NUMERIC ^ 12))::BIGINT;
+        -- div() is exact. floor(a / b) is not: the division rounds first, and a
+        -- quotient just below an integer becomes that integer.
+        ts_high := (div(current_tick, 2::NUMERIC ^ 41) %% (2::NUMERIC ^ 48))::BIGINT;
+        ts_mid  := (div(current_tick, 2::NUMERIC ^ 29) %% (2::NUMERIC ^ 12))::BIGINT;
         ts_low  := (current_tick %% (2::NUMERIC ^ 29))::BIGINT;
 
         hi := (ts_high << 16)
