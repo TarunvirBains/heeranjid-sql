@@ -1,41 +1,33 @@
 -- Corrects RanjIds that the PostgreSQL generators issued with a wrong timestamp
--- before version 0.6.0.
+-- before version 0.6.0. Read docs/migrations/misdated-ranjids.md in the
+-- HeeRanjID repository first: most databases do not need this.
 --
--- Why: the old generators split the timestamp with floor(tick / 2^41), and
--- PostgreSQL rounds that quotient before floor() sees it. Shortly before a
--- multiple of 2^41 or 2^29 ticks, the ID got a timestamp that is too late by
--- 2^41 ticks (25.45 days in microseconds) or 2^29 ticks, or, rarely, one that is
--- almost 2^41 ticks too early. A corrected generator reaches the late timestamps
--- in the future, and would then issue the same IDs a second time.
+-- Stop the writers. Run this in one transaction, before you install 0.6.0, as
+-- the owner of the tables and with the schema of HeeRanjID in search_path:
 --
--- Who needs it: see docs/migrations/misdated-ranjids.md in the HeeRanjID
--- repository. Microsecond precision without a ranj_epoch_offset is not affected.
---
--- How: stop the writers, then run everything in one transaction, as the owner of
--- the tables and with HeeRanjID's schema in search_path:
---
+--   \set ON_ERROR_STOP on
 --   BEGIN;
---   \i fix_misdated_ranjids.sql
---   -- every uuid column that holds IDs of the PostgreSQL generator
+--   \i postgres/upgrades/fix_misdated_ranjids.sql
+--   -- every uuid column with RanjIds of this database
 --   INSERT INTO ranjid_columns (table_name, column_name) VALUES
 --       ('events', 'id'), ('comments', 'event_id');
 --   -- columns with descending IDs (RanjIdDesc)
 --   INSERT INTO ranjid_columns VALUES ('audit_log', 'id_desc', true);
---   SELECT * FROM pg_temp.fix_misdated_ranjids();
+--   SELECT * FROM pg_temp.fix_misdated_ranjids(only_old_generators => true);
 --   -- install the generators of 0.6.0 here, then
---   COMMIT;        -- or ROLLBACK, if this was only a look at the result
+--   COMMIT;        -- or ROLLBACK, if you only want to see the list
 --
--- The function returns the old and the new value of every ID it changed. Keep
--- that list if other systems have copies of the IDs.
+-- only_old_generators is your statement that PostgreSQL generators from before
+-- 0.6.0 issued every ID in these columns. The script cannot find that out: a
+-- right ID of another source can look like a wrong one.
 --
--- Good to know:
--- - The file only creates temporary objects, which disappear with the session.
--- - It reads every row of the listed columns. Triggers on the tables fire.
--- - Do not list columns with IDs that an application made itself, for example
---   with RanjId::new: their timestamps were never split by PostgreSQL.
--- - If the corrected generators are already installed, only IDs that are still
---   ahead of the last position of their node can be told apart. The others are
---   left alone, with a warning. This needs an unchanged epoch and precision.
+-- The script changes an ID only if exactly one original is possible. It stops
+-- with an error, and changes nothing, if anything is in doubt: an ID with several
+-- originals or none, an original that is already in use, a foreign key that it
+-- cannot follow, or a table that is partitioned, inherited, or has triggers,
+-- rules or row security. The guide has a way to upgrade without changing IDs.
+--
+-- Everything it creates is temporary and disappears with the session.
 
 CREATE TEMP TABLE IF NOT EXISTS ranjid_columns (
     table_name  REGCLASS NOT NULL,
@@ -44,13 +36,28 @@ CREATE TEMP TABLE IF NOT EXISTS ranjid_columns (
     PRIMARY KEY (table_name, column_name)
 );
 
+-- The suspicious IDs, as they are in the column. The originals are ascending.
 CREATE TEMP TABLE IF NOT EXISTS misdated_ranjids (
-    wrong_id UUID PRIMARY KEY,
-    right_id UUID NOT NULL,
-    pass     INTEGER
+    table_name  REGCLASS NOT NULL,
+    column_name NAME NOT NULL,
+    old_id      UUID NOT NULL,
+    originals   UUID[] NOT NULL,
+    new_id      UUID,
+    row_count   BIGINT NOT NULL,
+    PRIMARY KEY (table_name, column_name, old_id)
 );
 
--- The tick that the old generators put into an ID when they meant `tick`.
+-- Converts between RanjId and RanjIdDesc, in both directions.
+CREATE OR REPLACE FUNCTION pg_temp.flip_ranjid(id UUID)
+RETURNS UUID LANGUAGE sql IMMUTABLE AS $$
+    SELECT string_agg(lpad(to_hex(
+               ('x' || substr(replace(id::TEXT, '-', ''), part.start, 16))::BIT(64)::BIGINT
+               # part.mask), 16, '0'), '' ORDER BY part.start)::UUID
+    FROM (VALUES (1, x'FFFFFFFFFFFF0FFF'::BIGINT), (17, x'0FFFFFFF8000FFFF'::BIGINT))
+         AS part(start, mask);
+$$;
+
+-- The tick that the old generators stored when they meant `tick`.
 CREATE OR REPLACE FUNCTION pg_temp.old_ranjid_tick(tick NUMERIC)
 RETURNS NUMERIC LANGUAGE sql IMMUTABLE AS $$
     SELECT (floor(tick / (2::NUMERIC ^ 41)) % (2::NUMERIC ^ 48)) * 2199023255552
@@ -58,125 +65,166 @@ RETURNS NUMERIC LANGUAGE sql IMMUTABLE AS $$
          + tick % 536870912;
 $$;
 
-CREATE OR REPLACE FUNCTION pg_temp.ranjid_parts(
-    id UUID, OUT is_ranjid BOOLEAN, OUT tick NUMERIC, OUT node_id INTEGER, OUT lo BIGINT
-)
-LANGUAGE plpgsql IMMUTABLE AS $$
+-- All IDs that the old generators may have meant when they issued `id`. NULL is a
+-- shortcut for "only `id` itself".
+CREATE OR REPLACE FUNCTION pg_temp.ranjid_originals(id UUID)
+RETURNS UUID[] LANGUAGE plpgsql IMMUTABLE AS $$
 DECLARE
     digits TEXT := replace(id::TEXT, '-', '');
     hi BIGINT := ('x' || left(digits, 16))::BIT(64)::BIGINT;
-BEGIN
-    lo := ('x' || right(digits, 16))::BIT(64)::BIGINT;
-    is_ranjid := (hi >> 12) & 15 = 8 AND (lo >> 62) & 3 = 2;
-    tick := ((hi >> 16) & 281474976710655)::NUMERIC * 2199023255552
-          + (hi & 4095) * 536870912
-          + ((lo >> 31) & 536870911);
-    node_id := (lo >> 16) & 32767;
-END;
-$$;
-
--- The ID that should have been issued instead of `id`, or NULL if `id` is right.
-CREATE OR REPLACE FUNCTION pg_temp.intended_ranjid(id UUID)
-RETURNS UUID LANGUAGE plpgsql IMMUTABLE AS $$
-DECLARE
-    p RECORD;
+    lo BIGINT := ('x' || right(digits, 16))::BIT(64)::BIGINT;
+    ticks_2_89 CONSTANT NUMERIC := 618970019642690137449562112;
+    below_2_29 BIGINT := 536870912 - ((lo >> 31) & 536870911);
+    stored NUMERIC;
     shift NUMERIC;
-    intended NUMERIC;
-    below_2_41 NUMERIC;
-    below_2_29 NUMERIC;
+    tick NUMERIC;
+    originals UUID[] := '{}';
 BEGIN
-    p := pg_temp.ranjid_parts(id);
-    IF NOT p.is_ranjid THEN
+    IF (hi >> 12) & 15 <> 8 OR (lo >> 62) & 3 <> 2 THEN
+        RAISE EXCEPTION '% is not a RanjId', id;
+    END IF;
+
+    -- The quotients had at least 4 and 8 decimals. So only the last
+    -- 2^41 * 0.00005 and 2^29 * 0.000000005 ticks before a multiple were rounded.
+    IF below_2_29 > 2 AND (hi & 4095 <> 4095 OR below_2_29 > 109951163) THEN
         RETURN NULL;
     END IF;
 
-    -- Cheap exit for nearly all IDs. The quotients kept at least 4 and 8
-    -- decimals, so only the last 2^41 * 0.00005 and 2^29 * 0.000000005 ticks
-    -- before a boundary were rounded up.
-    below_2_41 := 2199023255552 - p.tick % 2199023255552;
-    below_2_29 := 536870912 - p.tick % 536870912;
-    IF below_2_41 > 109951163 AND below_2_29 > 3 THEN
-        RETURN NULL;
-    END IF;
-
-    IF pg_temp.old_ranjid_tick(p.tick) = p.tick THEN
-        RETURN NULL;
-    END IF;
-    FOREACH shift IN ARRAY ARRAY[2199023255552, 536870912, 536870912 - 2199023255552] LOOP
-        intended := p.tick - shift;
-        IF intended >= 0 AND pg_temp.old_ranjid_tick(intended) = p.tick THEN
+    -- Rounding added 1 to the upper part, to the middle part, or to both. The
+    -- middle part goes from 4095 to 0, and the upper part from 2^48 - 1 to 0.
+    stored := ((hi >> 16) & 281474976710655)::NUMERIC * 2199023255552
+            + (hi & 4095) * 536870912 + (536870912 - below_2_29);
+    FOREACH shift IN ARRAY ARRAY[0, 2199023255552, 536870912, 536870912 - 2199023255552] LOOP
+        tick := (stored - shift + ticks_2_89) % ticks_2_89;
+        IF pg_temp.old_ranjid_tick(tick) = stored THEN
             -- Every shift is a multiple of 2^29, so the lower half stays.
-            RETURN (
-                lpad(to_hex(
-                    (div(intended, 2199023255552)::BIGINT << 16)
-                    | (8 << 12)
-                    | (div(intended, 536870912) % 4096)::BIGINT
-                ), 16, '0')
-                || lpad(to_hex(p.lo), 16, '0')
-            )::UUID;
+            originals := originals || (
+                lpad(to_hex((div(tick, 2199023255552)::BIGINT << 16) | (8 << 12)
+                            | (div(tick, 536870912) % 4096)::BIGINT), 16, '0')
+                || right(digits, 16))::UUID;
         END IF;
     END LOOP;
-    RETURN NULL;
+    RETURN originals;
 END;
 $$;
 
-CREATE OR REPLACE FUNCTION pg_temp.fix_misdated_ranjids()
-RETURNS TABLE (old_id UUID, new_id UUID)
+CREATE OR REPLACE FUNCTION pg_temp.fix_misdated_ranjids(only_old_generators BOOLEAN DEFAULT false)
+RETURNS TABLE (table_name REGCLASS, column_name NAME, old_id UUID, new_id UUID, row_count BIGINT)
 LANGUAGE plpgsql AS $$
+#variable_conflict use_column
 DECLARE
-    already_corrected BOOLEAN;
-    skipped BIGINT;
-    changed BIGINT;
-    current_pass INTEGER := 0;
     col RECORD;
     fk RECORD;
+    problem TEXT;
+    found BOOLEAN;
     defer_commands TEXT[] := '{}';
     restore_commands TEXT[] := '{}';
     command TEXT;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_temp.ranjid_columns) THEN
+    IF only_old_generators IS NOT TRUE THEN
+        RAISE EXCEPTION 'pass only_old_generators => true if generators from before 0.6.0 issued every ID in the listed columns'
+            USING HINT = 'A right ID of another source can look like a wrong one.';
+    ELSIF NOT EXISTS (SELECT 1 FROM pg_temp.ranjid_columns) THEN
         RAISE EXCEPTION 'list the columns to check in ranjid_columns first';
     END IF;
 
-    -- Waits for transactions that generated IDs, and keeps new ones out until
-    -- this transaction ends.
+    -- Waits for transactions that generated IDs, and keeps new ones out.
     LOCK TABLE heer_ranj_node_state IN EXCLUSIVE MODE;
 
-    SELECT p.prosrc LIKE '%div(current_tick, 2::NUMERIC ^ 41)%'
-    INTO already_corrected
-    FROM pg_proc AS p
-    WHERE p.oid = 'generate_ranjids(integer, integer, boolean)'::REGPROCEDURE;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_proc AS p
+        WHERE p.oid = to_regprocedure('generate_ranjids(integer, integer, boolean)')
+          AND strpos(p.prosrc, 'floor(current_tick / (2::NUMERIC ^ 41))') > 0
+          AND strpos(p.prosrc, 'floor(current_tick / (2::NUMERIC ^ 29))') > 0
+    ) THEN
+        RAISE EXCEPTION 'the installed generate_ranjids() is not one from before 0.6.0'
+            USING HINT = 'Once other generators have run, right and wrong IDs cannot be told apart.';
+    END IF;
 
-    -- An ID has to change everywhere at once, so both sides of a foreign key
-    -- must be listed.
+    TRUNCATE pg_temp.misdated_ranjids;
+    FOR col IN SELECT * FROM pg_temp.ranjid_columns ORDER BY table_name, column_name LOOP
+        EXECUTE format('LOCK TABLE %s IN SHARE ROW EXCLUSIVE MODE', col.table_name);
+
+        SELECT CASE
+            WHEN c.relkind <> 'r' OR c.relispartition OR EXISTS (
+                SELECT 1 FROM pg_inherits AS i WHERE c.oid IN (i.inhrelid, i.inhparent)
+            ) THEN 'is not a plain table without partitions or inheritance'
+            WHEN EXISTS (
+                SELECT 1 FROM pg_trigger AS t
+                WHERE t.tgrelid = c.oid AND NOT t.tgisinternal AND t.tgenabled <> 'D'
+            ) THEN 'has triggers, which could change the result'
+            WHEN EXISTS (SELECT 1 FROM pg_rewrite AS r WHERE r.ev_class = c.oid)
+                THEN 'has rules, which could change the result'
+            WHEN row_security_active(c.oid) THEN 'has row security, which can hide rows'
+            WHEN NOT EXISTS (
+                SELECT 1 FROM pg_attribute AS a
+                WHERE a.attrelid = c.oid AND a.attname = col.column_name
+                  AND a.atttypid = 'uuid'::REGTYPE AND a.attgenerated = ''
+            ) THEN format('has no ordinary uuid column %I', col.column_name)
+        END
+        INTO problem
+        FROM pg_class AS c
+        WHERE c.oid = col.table_name;
+        IF problem IS NOT NULL THEN
+            RAISE EXCEPTION '% %', col.table_name, problem;
+        END IF;
+
+        EXECUTE format(
+            'INSERT INTO pg_temp.misdated_ranjids (table_name, column_name, old_id, originals, row_count)
+             SELECT $1, $2, s.id, s.originals, count(*)
+             FROM (SELECT t.%2$I AS id, pg_temp.ranjid_originals(%3$s) AS originals
+                   FROM %1$s AS t WHERE t.%2$I IS NOT NULL OFFSET 0) AS s
+             WHERE s.originals IS NOT NULL
+             GROUP BY s.id, s.originals',
+            col.table_name, col.column_name,
+            format(CASE WHEN col.descending THEN 'pg_temp.flip_ranjid(t.%I)' ELSE 't.%I' END, col.column_name))
+        USING col.table_name, col.column_name;
+
+        UPDATE pg_temp.misdated_ranjids AS m
+        SET new_id = CASE WHEN col.descending THEN pg_temp.flip_ranjid(m.originals[1]) ELSE m.originals[1] END
+        WHERE m.table_name = col.table_name AND m.column_name = col.column_name
+          AND cardinality(m.originals) = 1;
+    END LOOP;
+    DELETE FROM pg_temp.misdated_ranjids AS m WHERE m.new_id = m.old_id;
+
+    SELECT string_agg(format('%s in %s.%I has %s', d.old_id, d.table_name, d.column_name,
+               CASE cardinality(d.originals) WHEN 0 THEN 'none' ELSE cardinality(d.originals)::TEXT END), E'\n')
+    INTO problem
+    FROM (SELECT * FROM pg_temp.misdated_ranjids AS m WHERE m.new_id IS NULL LIMIT 20) AS d;
+    IF problem IS NOT NULL THEN
+        RAISE EXCEPTION 'some IDs do not have exactly one possible original'
+            USING DETAIL = problem,
+                  HINT = 'An ID without one was not issued by a generator from before 0.6.0.';
+    END IF;
+
+    IF NOT EXISTS (SELECT 1 FROM pg_temp.misdated_ranjids) THEN
+        RETURN;
+    END IF;
+
+    -- The same ID has to change on both sides of a foreign key.
     FOR fk IN
-        SELECT k.*,
-               EXISTS (SELECT 1 FROM pg_temp.ranjid_columns AS l
-                       WHERE l.table_name = k.child AND l.column_name = k.child_column) AS child_listed,
-               EXISTS (SELECT 1 FROM pg_temp.ranjid_columns AS l
-                       WHERE l.table_name = k.parent AND l.column_name = k.parent_column) AS parent_listed
-        FROM (
-            SELECT con.conrelid::REGCLASS AS child, ca.attname AS child_column,
-                   con.confrelid::REGCLASS AS parent, pa.attname AS parent_column,
-                   con.conname, con.confupdtype, con.condeferrable, con.condeferred
-            FROM pg_constraint AS con
-            CROSS JOIN LATERAL unnest(con.conkey, con.confkey) AS pair(child, parent)
-            JOIN pg_attribute AS ca ON ca.attrelid = con.conrelid AND ca.attnum = pair.child
-            JOIN pg_attribute AS pa ON pa.attrelid = con.confrelid AND pa.attnum = pair.parent
-            WHERE con.contype = 'f' AND con.conparentid = 0
-        ) AS k
+        SELECT con.conrelid::REGCLASS AS child, ca.attname AS child_column, con.conname,
+               con.condeferrable, con.condeferred, con.confupdtype,
+               con.confrelid::REGCLASS AS parent, pa.attname AS parent_column,
+               cl.descending AS child_descending, pl.descending AS parent_descending,
+               COALESCE((to_jsonb(con) ->> 'conenforced')::BOOLEAN, true) AS enforced
+        FROM pg_constraint AS con
+        CROSS JOIN LATERAL unnest(con.conkey, con.confkey) AS pair(child, parent)
+        JOIN pg_attribute AS ca ON ca.attrelid = con.conrelid AND ca.attnum = pair.child
+        JOIN pg_attribute AS pa ON pa.attrelid = con.confrelid AND pa.attnum = pair.parent
+        LEFT JOIN pg_temp.ranjid_columns AS cl
+            ON cl.table_name = con.conrelid AND cl.column_name = ca.attname
+        LEFT JOIN pg_temp.ranjid_columns AS pl
+            ON pl.table_name = con.confrelid AND pl.column_name = pa.attname
+        WHERE con.contype = 'f' AND (cl.table_name IS NOT NULL OR pl.table_name IS NOT NULL)
     LOOP
-        CONTINUE WHEN NOT fk.child_listed AND NOT fk.parent_listed;
-        IF NOT fk.child_listed THEN
-            RAISE EXCEPTION '%.% references %.% and must be listed in ranjid_columns too',
+        IF fk.child_descending IS NULL OR fk.parent_descending IS NULL THEN
+            RAISE EXCEPTION 'list both %.% and %.% in ranjid_columns: a foreign key connects them',
                 fk.child, fk.child_column, fk.parent, fk.parent_column;
-        ELSIF NOT fk.parent_listed THEN
-            RAISE EXCEPTION '%.% is referenced by %.% and must be listed in ranjid_columns too',
-                fk.parent, fk.parent_column, fk.child, fk.child_column;
-        ELSIF fk.confupdtype NOT IN ('a', 'c') THEN
-            RAISE EXCEPTION 'foreign key % on % has an ON UPDATE action that cannot follow a changed ID',
-                fk.conname, fk.child
-                USING HINT = 'Recreate it with ON UPDATE NO ACTION or CASCADE for the correction.';
+        ELSIF fk.child_descending <> fk.parent_descending
+              OR fk.confupdtype NOT IN ('a', 'c') OR NOT fk.enforced THEN
+            RAISE EXCEPTION 'foreign key % on % cannot follow a changed ID', fk.conname, fk.child
+                USING HINT = 'It must be enforced, with ON UPDATE NO ACTION or CASCADE, and both sides ascending or both descending.';
         END IF;
         defer_commands := defer_commands || format(
             'ALTER TABLE %s ALTER CONSTRAINT %I DEFERRABLE INITIALLY DEFERRED', fk.child, fk.conname);
@@ -187,82 +235,59 @@ BEGIN
                  ELSE 'NOT DEFERRABLE' END);
     END LOOP;
 
-    TRUNCATE pg_temp.misdated_ranjids;
-    FOR col IN SELECT l.* FROM pg_temp.ranjid_columns AS l LOOP
+    -- This also refuses chains and cycles, where one original is another wrong ID.
+    FOR col IN SELECT * FROM pg_temp.ranjid_columns LOOP
         EXECUTE format(
-            'INSERT INTO pg_temp.misdated_ranjids (wrong_id, right_id)
-             SELECT found.id, found.intended
-             FROM (SELECT v.id, pg_temp.intended_ranjid(v.id) AS intended
-                   FROM (SELECT %2$s AS id FROM %1$s AS t WHERE t.%3$I IS NOT NULL) AS v
-                   OFFSET 0) AS found
-             WHERE found.intended IS NOT NULL
-             ON CONFLICT DO NOTHING',
-            col.table_name,
-            format(CASE WHEN col.descending THEN 'ranjid_to_asc(t.%I)' ELSE 't.%I' END, col.column_name),
-            col.column_name);
-    END LOOP;
-
-    IF already_corrected THEN
-        -- A corrected generator never went past the last position of its node, so
-        -- an ID ahead of that position is an old one. Behind it, a right ID looks
-        -- the same as a wrong one.
-        DELETE FROM pg_temp.misdated_ranjids AS m
-        WHERE EXISTS (
-            SELECT 1
-            FROM pg_temp.ranjid_parts(m.wrong_id) AS p
-            JOIN heer_ranj_node_state AS s ON s.node_id = p.node_id
-            WHERE p.tick <= s.last_id_time
-        );
-        GET DIAGNOSTICS skipped = ROW_COUNT;
-        IF skipped > 0 THEN
-            RAISE WARNING '% IDs may be misdated but were left alone, because the corrected generators may have issued them', skipped;
+            'SELECT EXISTS (
+                 SELECT 1 FROM %1$s AS t WHERE t.%2$I IN (
+                     SELECT unnest(ARRAY[m.originals[1], pg_temp.flip_ranjid(m.originals[1])])
+                     FROM pg_temp.misdated_ranjids AS m))',
+            col.table_name, col.column_name)
+        INTO found;
+        IF found THEN
+            RAISE EXCEPTION '%.% already contains the original of a wrong ID', col.table_name, col.column_name;
         END IF;
-    END IF;
-
-    IF NOT EXISTS (SELECT 1 FROM pg_temp.misdated_ranjids) THEN
-        RETURN;
-    END IF;
-    ANALYZE pg_temp.misdated_ranjids;
+    END LOOP;
 
     FOREACH command IN ARRAY defer_commands LOOP
         EXECUTE command;
     END LOOP;
-
-    -- The right ID of one row can be the wrong ID of another. Free it first.
-    LOOP
-        current_pass := current_pass + 1;
-        UPDATE pg_temp.misdated_ranjids AS m
-        SET pass = current_pass
-        WHERE m.pass IS NULL
-          AND NOT EXISTS (
-              SELECT 1 FROM pg_temp.misdated_ranjids AS other
-              WHERE other.wrong_id = m.right_id AND other.pass IS NULL
-          );
-        GET DIAGNOSTICS changed = ROW_COUNT;
-        EXIT WHEN changed = 0;
-
-        FOR col IN SELECT l.* FROM pg_temp.ranjid_columns AS l LOOP
-            EXECUTE format(
-                CASE WHEN col.descending THEN
-                    'UPDATE %1$s AS t SET %2$I = ranjid_to_desc(m.right_id)
-                     FROM pg_temp.misdated_ranjids AS m
-                     WHERE t.%2$I = ranjid_to_desc(m.wrong_id) AND m.pass = $1'
-                ELSE
-                    'UPDATE %1$s AS t SET %2$I = m.right_id
-                     FROM pg_temp.misdated_ranjids AS m
-                     WHERE t.%2$I = m.wrong_id AND m.pass = $1'
-                END, col.table_name, col.column_name)
-            USING current_pass;
-        END LOOP;
+    FOR col IN SELECT * FROM pg_temp.ranjid_columns LOOP
+        EXECUTE format(
+            'UPDATE %1$s AS t SET %2$I = m.new_id FROM pg_temp.misdated_ranjids AS m
+             WHERE m.table_name = $1 AND m.column_name = $2 AND t.%2$I = m.old_id',
+            col.table_name, col.column_name)
+        USING col.table_name, col.column_name;
     END LOOP;
-
-    -- Check the foreign keys now, then put them back as they were.
     SET CONSTRAINTS ALL IMMEDIATE;
     FOREACH command IN ARRAY restore_commands LOOP
         EXECUTE command;
     END LOOP;
 
+    -- Look at the tables again: every row must have its new ID, and none the old.
+    FOR col IN SELECT * FROM pg_temp.ranjid_columns LOOP
+        EXECUTE format(
+            'SELECT EXISTS (
+                 SELECT 1 FROM %1$s AS t
+                 WHERE t.%2$I IN (SELECT m.old_id FROM pg_temp.misdated_ranjids AS m
+                                  WHERE m.table_name = $1 AND m.column_name = $2)
+             ) OR EXISTS (
+                 SELECT 1 FROM pg_temp.misdated_ranjids AS m
+                 LEFT JOIN (SELECT t.%2$I AS id, count(*) AS n FROM %1$s AS t GROUP BY 1) AS now
+                     ON now.id = m.new_id
+                 WHERE m.table_name = $1 AND m.column_name = $2
+                   AND now.n IS DISTINCT FROM m.row_count)',
+            col.table_name, col.column_name)
+        INTO found
+        USING col.table_name, col.column_name;
+        IF found THEN
+            RAISE EXCEPTION 'the IDs in %.% are not as expected after the change', col.table_name, col.column_name;
+        END IF;
+    END LOOP;
+
     RETURN QUERY
-    SELECT m.wrong_id, m.right_id FROM pg_temp.misdated_ranjids AS m ORDER BY m.wrong_id;
+    SELECT m.table_name, m.column_name, m.old_id, m.new_id, m.row_count
+    FROM pg_temp.misdated_ranjids AS m
+    ORDER BY m.table_name::TEXT, m.column_name, m.old_id;
 END;
 $$;
