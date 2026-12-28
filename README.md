@@ -278,6 +278,7 @@ postgres/
 │   ├── generate_heerid.sql         -- HeerId generation
 │   └── generate_ranjid.sql         -- RanjId generation
 ├── upgrades/
+│   ├── check_earlier_ranjids.sql   -- stops install.sql at old generators
 │   └── fix_misdated_ranjids.sql    -- corrects RanjIds with a wrong timestamp
 └── queries/
     ├── fetch_node.sql              -- node lookup
@@ -290,8 +291,9 @@ postgres/
 The PostgreSQL generators of earlier versions could issue RanjIds with a wrong
 timestamp. The corrected generators can issue the same IDs a second time. Before
 you replace the generators of an existing database, read
-[Misdated RanjIds before 0.6.0](https://github.com/TarunvirBains/HeeRanjID/blob/main/docs/migrations/misdated-ranjids.md),
-and run `postgres/upgrades/fix_misdated_ranjids.sql` if it applies to you.
+[Misdated RanjIds before 0.6.0](https://github.com/TarunvirBains/HeeRanjID/blob/main/docs/migrations/misdated-ranjids.md).
+`postgres/install.sql` stops if it finds old generators, until you run
+`SET heeranjid.earlier_ranjids_checked = 'true';`.
 
 A database that uses microsecond precision without a `ranj_epoch_offset`, or no
 RanjIds, only needs the new generators.
