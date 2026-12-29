@@ -142,8 +142,9 @@ BEGIN
         SET @emit_count = CASE WHEN @remaining < @available_this_tick THEN @remaining ELSE @available_this_tick END;
 
         -- Decompose 89-bit timestamp using NUMERIC(38,0) arithmetic
-        SET @ts_high = CAST(FLOOR(@current_tick / @pow2_41) % @pow2_48 AS BIGINT);
-        SET @ts_mid  = CAST(FLOOR(@current_tick / @pow2_29) % @pow2_12 AS BIGINT);
+        -- The remainder goes first, so that the quotient is exact and needs no rounding.
+        SET @ts_high = CAST((@current_tick - @current_tick % @pow2_41) / @pow2_41 % @pow2_48 AS BIGINT);
+        SET @ts_mid  = CAST((@current_tick - @current_tick % @pow2_29) / @pow2_29 % @pow2_12 AS BIGINT);
         SET @ts_low  = CAST(@current_tick % @pow2_29 AS BIGINT);
 
         -- Upper 8 bytes: ts_high(48) | version=8(4) | ts_mid(12)
